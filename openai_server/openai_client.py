@@ -63,17 +63,25 @@ def get_files_from_ids(usage=None, client=None, file_ids=None, work_dir=None):
         work_dir = temp_dir
 
     files = []
+    reserved_paths = set()
     for file_id in file_ids:
-        new_filename = os.path.join(
-            work_dir, os.path.basename(response_dict[file_id]["filename"])
-        )
-        if os.path.exists(new_filename):
-            # FIXME: small chance different with same name
-            pass
-        else:
-            content = client.files.content(file_id).content
-            with open(new_filename, "wb") as f:
-                f.write(content)
+        base_name = os.path.basename(response_dict[file_id]["filename"]) or "file"
+        new_filename = os.path.join(work_dir, base_name)
+        # same-named inputs/artifacts must each be kept as an independent,
+        # usable file instead of silently reusing an unrelated existing copy
+        if new_filename in reserved_paths or os.path.exists(new_filename):
+            stem, ext = os.path.splitext(base_name)
+            counter = 1
+            while True:
+                candidate = os.path.join(work_dir, f"{stem}_{counter}{ext}")
+                if candidate not in reserved_paths and not os.path.exists(candidate):
+                    new_filename = candidate
+                    break
+                counter += 1
+        reserved_paths.add(new_filename)
+        content = client.files.content(file_id).content
+        with open(new_filename, "wb") as f:
+            f.write(content)
         files.append(new_filename)
 
     return files

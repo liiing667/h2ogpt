@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import uuid
 from collections import defaultdict
 
@@ -338,6 +339,73 @@ def get_user_dir(authorization):
 
 meta_ext = ".____meta______"
 
+# keep uploads memory bounded regardless of file size (64MiB must fit easily)
+upload_chunk_size = 1024 * 1024
+
+
+def safe_public_filename(filename):
+    """
+    Return a public, path-free file name.
+
+    Never expose server paths in public records: only the bare base name is
+    kept, any directory component (relative or absolute) is stripped, and
+    traversal sequences are neutralised.
+    """
+    if not filename:
+        return "file"
+    # both POSIX and Windows style separators must be stripped
+    base_name = os.path.basename(filename.replace("\\", os.sep).replace("/", os.sep))
+    base_name = base_name.strip().strip("\x00")
+    if not base_name or base_name in (".", ".."):
+        base_name = "file"
+    return base_name
+
+
+def unique_destination_path(dest_dir, filename, reserved_paths=None):
+    """
+    Return a path inside dest_dir whose base name does not collide with
+    existing files or with already-reserved paths, so same-named inputs are
+    all kept as independent, usable files.
+    """
+    reserved_paths = set(reserved_paths or ())
+    base_name = safe_public_filename(filename)
+    candidate = os.path.join(dest_dir, base_name)
+    if not (os.path.exists(candidate) or candidate in reserved_paths):
+        return candidate
+
+    stem, ext = os.path.splitext(base_name)
+    counter = 1
+    while True:
+        candidate = os.path.join(dest_dir, "%s_%d%s" % (stem, counter, ext))
+        if not (os.path.exists(candidate) or candidate in reserved_paths):
+            return candidate
+        counter += 1
+
+
+def write_file_streaming(file_path, content_iter):
+    """
+    Stream content_iter (bytes or an iterable of byte chunks) to file_path
+    without ever holding the whole file in memory at once.
+    """
+    if isinstance(content_iter, (bytes, bytearray, memoryview)):
+        with open(file_path, "wb") as f:
+            # memoryview slicing avoids copying the (already buffered) payload
+            view = memoryview(bytes(content_iter))
+            for offset in range(0, len(view), upload_chunk_size):
+                f.write(view[offset:offset + upload_chunk_size])
+    elif hasattr(content_iter, "read"):
+        with open(file_path, "wb") as f:
+            while True:
+                chunk = content_iter.read(upload_chunk_size)
+                if not chunk:
+                    break
+                f.write(chunk)
+    else:
+        with open(file_path, "wb") as f:
+            for chunk in content_iter:
+                if chunk:
+                    f.write(chunk)
+
 
 def run_upload_api(content, filename, purpose, authorization, created_at_orig=None):
     user_dir = get_user_dir(authorization)
@@ -349,8 +417,7 @@ def run_upload_api(content, filename, purpose, authorization, created_at_orig=No
     file_path = os.path.join(user_dir, file_id)
     file_path_meta = os.path.join(user_dir, file_id + meta_ext)
 
-    with open(file_path, "wb") as f:
-        f.write(content)
+    write_file_streaming(file_path, content)
 
     file_stat = os.stat(file_path)
     response_dict = dict(
@@ -358,13 +425,83 @@ def run_upload_api(content, filename, purpose, authorization, created_at_orig=No
         object="file",
         bytes=file_stat.st_size,
         created_at=int(file_stat.st_ctime) if not created_at_orig else created_at_orig,
-        filename=filename,
+        # public record must never contain server-side paths
+        filename=safe_public_filename(filename),
         purpose=purpose,
     )
 
     with open(file_path_meta, "wt") as f:
         f.write(json.dumps(response_dict))
     return response_dict
+
+
+def register_agent_artifact_file(file_path, authorization, created_at_orig=None):
+    """
+    Register an agent work-space artifact into the public file area as a
+    single stored copy with exactly one public record.
+
+    * no extra copy is left behind in the file area (one record, one blob)
+    * the public filename is the bare file name, never a server path
+    * same-named artifacts remain independently usable (unique blob ids,
+      path-free display names kept only in the metadata)
+    """
+    user_dir = get_user_dir(authorization)
+    if not os.path.isdir(user_dir):
+        os.makedirs(user_dir, exist_ok=True)
+
+    public_name = safe_public_filename(os.path.basename(file_path))
+    file_id = str(uuid.uuid4())
+    dest_path = os.path.join(user_dir, file_id)
+
+    # Prefer a hard link: the agent work-space keeps its own usable copy while
+    # the file area stores one shared on-disk blob (no extra disk usage).
+    # Fall back to a copy, and only move when neither is possible (e.g. cross
+    # device and no permission to copy).
+    try:
+        os.link(file_path, dest_path)
+    except OSError:
+        try:
+            shutil.copyfile(file_path, dest_path)
+        except (OSError, shutil.Error):
+            try:
+                shutil.move(file_path, dest_path)
+            except (OSError, shutil.Error):
+                raise
+
+    file_stat = os.stat(dest_path)
+    response_dict = dict(
+        id=file_id,
+        object="file",
+        bytes=file_stat.st_size,
+        created_at=int(file_stat.st_ctime) if not created_at_orig else created_at_orig,
+        filename=public_name,
+        purpose="assistants",
+    )
+    with open(os.path.join(user_dir, file_id + meta_ext), "wt") as f:
+        f.write(json.dumps(response_dict))
+    return response_dict
+
+
+def delete_file_api(file_id, authorization):
+    """
+    Delete both the stored content and its metadata for one file id.
+
+    After deletion nothing about the file can be listed, retrieved or
+    downloaded, and the file-area space is released. Returns True when the
+    file existed and was removed, False when there was nothing to delete.
+    """
+    user_dir = get_user_dir(authorization)
+    file_path = os.path.join(user_dir, file_id)
+    file_path_meta = file_path + meta_ext
+
+    removed = False
+    if os.path.isfile(file_path):
+        os.remove(file_path)
+        removed = True
+    if os.path.isfile(file_path_meta):
+        os.remove(file_path_meta)
+        removed = True
+    return removed
 
 
 def run_download_api(file_id, authorization):
@@ -376,22 +513,27 @@ def run_download_api(file_id, authorization):
     file_path = os.path.join(user_dir, file_id)
     file_path_meta = os.path.join(user_dir, file_id + meta_ext)
 
-    with open(file_path, "rb") as f:
-        content = f.read()
-
     with open(file_path_meta, "rt") as f:
         response_dict = json.loads(f.read())
     assert isinstance(response_dict, dict), "response_dict should be a dict"
+
+    with open(file_path, "rb") as f:
+        content = f.read()
     return response_dict, content
 
 
 def run_download_api_all(agent_files, authorization, agent_work_dir):
+    reserved_paths = set()
     for file_id in agent_files:
         response_dict, content = run_download_api(file_id, authorization)
-        filename = response_dict['filename']
-        new_file = os.path.join(agent_work_dir, filename)
+        # public file names are path-free, but same-named inputs must each get
+        # their own independent copy in the agent work-space
+        filename = safe_public_filename(response_dict['filename'])
+        new_file = unique_destination_path(agent_work_dir, filename, reserved_paths)
+        reserved_paths.add(new_file)
         with open(new_file, "wb") as f:
             f.write(content)
+    return agent_work_dir
 
 
 def extract_xml_tags(full_text, tags=['name', 'page']):

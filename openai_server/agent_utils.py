@@ -9,7 +9,7 @@ import time
 import requests
 from PIL import Image
 
-from openai_server.backend_utils import get_user_dir, run_upload_api, extract_xml_tags
+from openai_server.backend_utils import register_agent_artifact_file, extract_xml_tags
 
 
 def get_have_internet():
@@ -241,23 +241,17 @@ def get_ret_dict_and_handle_files(chat_result, chat_result_planning,
     # guardrail artifacts even if LLM never saw them, shouldn't show user either
     file_list = guardrail_files(file_list)
 
-    # copy files so user can download
-    user_dir = get_user_dir(authorization)
-    if not os.path.isdir(user_dir):
-        os.makedirs(user_dir, exist_ok=True)
     file_ids = []
     for file in file_list:
         file_stat = os.stat(file)
         created_at_orig = int(file_stat.st_ctime)
 
-        new_path = os.path.join(user_dir, os.path.basename(file))
-        shutil.copy(file, new_path)
-        with open(new_path, "rb") as f:
-            content = f.read()
-        purpose = 'assistants'
-        response_dict = run_upload_api(content, new_path, purpose, authorization, created_at_orig=created_at_orig)
-        file_id = response_dict['id']
-        file_ids.append(file_id)
+        # hand each artifact to the file area exactly once:
+        # one public record per artifact, path-free filename, single stored copy
+        response_dict = register_agent_artifact_file(
+            file, authorization, created_at_orig=created_at_orig
+        )
+        file_ids.append(response_dict['id'])
 
     # temp_dir.cleanup()
     if autogen_run_code_in_docker and autogen_stop_docker_executor:

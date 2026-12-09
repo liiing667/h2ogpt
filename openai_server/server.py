@@ -8,6 +8,7 @@ import json
 import time
 import traceback
 import uuid
+import tempfile
 from traceback import print_exception
 from typing import List, Dict, Optional, Literal, Union, Any
 
@@ -23,7 +24,14 @@ from fastapi import File, UploadFile
 from sse_starlette import EventSourceResponse
 from starlette.responses import PlainTextResponse
 
-from openai_server.backend_utils import get_user_dir, run_upload_api, meta_ext
+from openai_server.backend_utils import (
+    get_user_dir,
+    run_upload_api,
+    delete_file_api,
+    safe_public_filename,
+    meta_ext,
+    upload_chunk_size,
+)
 
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -1059,9 +1067,34 @@ async def upload_file(
         purpose: str = Form(...),
         authorization: str = Header(None)
 ):
-    content = await file.read()
-    filename = file.filename
-    response_dict = run_upload_api(content, filename, purpose, authorization)
+    # Spool the upload to a temporary file in bounded chunks instead of reading
+    # the whole payload into memory, so large uploads do not inflate RSS.
+    filename = safe_public_filename(file.filename)
+
+    user_dir = get_user_dir(authorization)
+    os.makedirs(user_dir, exist_ok=True)
+    # keep the spool on the same filesystem as the final blob
+    tmp = tempfile.NamedTemporaryFile(delete=False, dir=user_dir)
+    tmp_path = tmp.name
+    try:
+        while True:
+            chunk = await file.read(upload_chunk_size)
+            if not chunk:
+                break
+            tmp.write(chunk)
+    except Exception:
+        tmp.close()
+        os.remove(tmp_path)
+        raise
+    else:
+        tmp.close()
+
+    try:
+        with open(tmp_path, "rb") as spooled:
+            response_dict = run_upload_api(spooled, filename, purpose, authorization)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
     response = UploadFileResponse(**response_dict)
     return response
@@ -1101,13 +1134,15 @@ async def list_files(request: Request, authorization: str = Header(None)):
         if file_path.endswith(meta_ext):
             continue
         if os.path.isfile(file_path):
-            file_stat = os.stat(file_path)
             file_path_meta = os.path.join(user_dir, file_id + meta_ext)
             if os.path.isfile(file_path_meta):
                 with open(file_path_meta, "rt") as f:
                     meta = json.loads(f.read())
+                # metadata is the single source of truth for a public record;
+                # orphaned blobs without metadata are not exposed
+                file_stat = os.stat(file_path)
             else:
-                meta = {}
+                continue
 
             files_list.append(
                 FileData(
@@ -1137,6 +1172,8 @@ class RetrieveFileResponse(BaseModel):
 @global_limiter.limit(file_limiter_global)
 async def retrieve_file(request: Request, file_id: str, authorization: str = Header(None)):
     user_dir = get_user_dir(authorization)
+    if file_id != os.path.basename(file_id) or file_id in ("", ".", ".."):
+        raise HTTPException(status_code=400, detail=f"retrieve_file: invalid file id: {file_id}")
     file_path = os.path.join(user_dir, file_id)
 
     if not os.path.exists(file_path):
@@ -1173,14 +1210,17 @@ class DeleteFileResponse(BaseModel):
 @global_limiter.limit(file_limiter_global)
 async def delete_file(request: Request, file_id: str, authorization: str = Header(None)):
     user_dir = get_user_dir(authorization)
+    # never allow path traversal through a file id
+    if file_id != os.path.basename(file_id) or file_id in ("", ".", ".."):
+        raise HTTPException(status_code=400, detail=f"delete_file: invalid file id: {file_id}")
     file_path = os.path.join(user_dir, file_id)
 
-    if not os.path.exists(file_path):
+    file_path_meta = file_path + meta_ext
+    if not (os.path.exists(file_path) or os.path.exists(file_path_meta)):
         raise HTTPException(status_code=404, detail=f"delete_file {file_id}: File not found")
 
     try:
-        os.remove(file_path)
-        deleted = True
+        deleted = delete_file_api(file_id, authorization)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"An error occurred while deleting the file: {str(e)}")
 
@@ -1199,19 +1239,19 @@ async def delete_file(request: Request, file_id: str, authorization: str = Heade
 async def retrieve_file_content(request: Request, file_id: str, stream: bool = Query(False),
                                 authorization: str = Header(None)):
     user_dir = get_user_dir(authorization)
+    if file_id != os.path.basename(file_id) or file_id in ("", ".", ".."):
+        raise HTTPException(status_code=400,
+                            detail=f"retrieve_file_content: invalid file id: {file_id}")
     file_path = os.path.join(user_dir, file_id)
 
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail=f"retrieve_file_content: {file_id}: File not found")
 
-    if stream:
-        def iter_file():
-            with open(file_path, mode="rb") as file_like:
-                while chunk := file_like.read(1024):
-                    yield chunk
+    # Always stream in bounded chunks (1 MiB) so downloading large files does
+    # not load the whole payload into the process memory.
+    def iter_file():
+        with open(file_path, mode="rb") as file_like:
+            while chunk := file_like.read(upload_chunk_size):
+                yield chunk
 
-        return StreamingResponse(iter_file(), media_type="application/octet-stream")
-    else:
-        with open(file_path, mode="rb") as file:
-            content = file.read()
-        return Response(content, media_type="application/octet-stream")
+    return StreamingResponse(iter_file(), media_type="application/octet-stream")
